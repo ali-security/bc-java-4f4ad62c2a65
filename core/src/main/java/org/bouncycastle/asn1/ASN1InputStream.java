@@ -401,21 +401,14 @@ public class ASN1InputStream
         throws IOException
     {
         int len = defIn.getRemaining() / 2;
+        // Read the content first (Streams.readLenBytesFully grows its buffer as bytes arrive) rather
+        // than sizing a char[] from the declared length up front, so a short crafted header cannot
+        // drive a heap-sized allocation before any data was read (CWE-789).
+        byte[] bytes = Streams.readLenBytesFully(defIn, len * 2);
         char[] buf = new char[len];
-        int totalRead = 0;
-        while (totalRead < len)
+        for (int i = 0; i != len; i++)
         {
-            int ch1 = defIn.read();
-            if (ch1 < 0)
-            {
-                break;
-            }
-            int ch2 = defIn.read();
-            if (ch2 < 0)
-            {
-                break;
-            }
-            buf[totalRead++] = (char)((ch1 << 8) | (ch2 & 0xff));
+            buf[i] = (char)((bytes[2 * i] << 8) | (bytes[2 * i + 1] & 0xff));
         }
 
         return buf;

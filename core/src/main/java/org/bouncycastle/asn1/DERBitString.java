@@ -303,14 +303,22 @@ public class DERBitString
         }
 
         int padBits = stream.read();
-        byte[] data = new byte[length - 1];
+        byte[] data;
 
-        if (data.length != 0)
+        try
         {
-            if (Streams.readFully(stream, data) != data.length)
+            // Grow the buffer as bytes arrive rather than allocating new byte[length - 1] up front,
+            // so a short crafted header cannot drive a heap-sized allocation before any data was
+            // read (CWE-789). A DefiniteLengthInputStream reports truncation itself.
+            data = Streams.readLenBytesFully(stream, length - 1);
+        }
+        catch (EOFException e)
+        {
+            if (stream instanceof DefiniteLengthInputStream)
             {
-                throw new EOFException("EOF encountered in middle of BIT STRING");
+                throw e;
             }
+            throw new EOFException("EOF encountered in middle of BIT STRING");
         }
 
         return new DERBitString(data, padBits);
