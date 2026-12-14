@@ -15,10 +15,15 @@ import org.bouncycastle.crypto.InvalidCipherTextException;
 import org.bouncycastle.crypto.digests.SHA1Digest;
 import org.bouncycastle.crypto.digests.SHA256Digest;
 import org.bouncycastle.crypto.encodings.OAEPEncoding;
+import org.bouncycastle.crypto.engines.RSABlindedEngine;
 import org.bouncycastle.crypto.engines.RSAEngine;
+import org.bouncycastle.crypto.generators.MGF1BytesGenerator;
+import org.bouncycastle.crypto.params.MGFParameters;
 import org.bouncycastle.crypto.params.ParametersWithRandom;
 import org.bouncycastle.crypto.params.RSAKeyParameters;
 import org.bouncycastle.crypto.params.RSAPrivateCrtKeyParameters;
+import org.bouncycastle.util.Arrays;
+import org.bouncycastle.util.BigIntegers;
 import org.bouncycastle.util.encoders.Hex;
 import org.bouncycastle.util.test.SimpleTest;
 
@@ -745,6 +750,192 @@ public class OAEPTest
         encDec(keySize + " " + no, pubParam, privParam, seed, input, output);
     }
 
+    /*
+     * CVE-2020-26939: every malformed OAEP block has to be rejected in the same way, so the
+     * decoder does not reveal which of its checks failed.
+     */
+    private void decodingErrorTest(
+        String label,
+        RSAKeyParameters pubParam,
+        RSAKeyParameters privParam)
+        throws Exception
+    {
+        decodingErrorTest(label + " RSAEngine", new RSAEngine(), pubParam, privParam);
+        decodingErrorTest(label + " RSABlindedEngine", new RSABlindedEngine(), pubParam, privParam);
+    }
+
+    private void decodingErrorTest(
+        String label,
+        AsymmetricBlockCipher engine,
+        RSAKeyParameters pubParam,
+        RSAKeyParameters privParam)
+        throws Exception
+    {
+        int blockLength = (pubParam.getModulus().bitLength() + 7) / 8 - 1;
+        byte[] lHash = new byte[20];
+        byte[] msg = Hex.decode("54859b342c49ea2a");
+
+        SHA1Digest digest = new SHA1Digest();
+
+        digest.doFinal(lHash, 0);
+
+        //
+        // a correctly formed block decodes - confirms the crafted ciphertexts get as far as the padding checks.
+        //
+        byte[] block = createEncodedBlock(blockLength, lHash, (byte)0x01, msg);
+
+        AsymmetricBlockCipher cipher = new OAEPEncoding(engine);
+
+        cipher.init(false, privParam);
+
+        byte[] c = rawEncrypt(pubParam, new BigInteger(1, block));
+        byte[] out = cipher.processBlock(c, 0, c.length);
+
+        if (!areEqual(msg, out))
+        {
+            fail(label + " crafted block failed decoding");
+        }
+
+        //
+        // label hash wrong
+        //
+        byte[] badHash = Arrays.clone(lHash);
+
+        badHash[0] ^= 0x01;
+
+        block = createEncodedBlock(blockLength, badHash, (byte)0x01, msg);
+
+        checkDataWrong(label + " wrong hash", engine, privParam, rawEncrypt(pubParam, new BigInteger(1, block)));
+
+        //
+        // data start marker wrong
+        //
+        block = createEncodedBlock(blockLength, lHash, (byte)0x02, msg);
+
+        checkDataWrong(label + " wrong start", engine, privParam, rawEncrypt(pubParam, new BigInteger(1, block)));
+
+        //
+        // no data start marker at all
+        //
+        block = createEncodedBlock(blockLength, lHash, (byte)0x00, new byte[0]);
+
+        checkDataWrong(label + " no start", engine, privParam, rawEncrypt(pubParam, new BigInteger(1, block)));
+
+        //
+        // decrypted value longer than the OAEP block (leading byte non-zero), the rest a valid encoding
+        //
+        block = createEncodedBlock(blockLength, lHash, (byte)0x01, msg);
+
+        BigInteger m = BigInteger.ONE.shiftLeft(8 * blockLength).add(new BigInteger(1, block));
+
+        checkDataWrong(label + " long data", engine, privParam, rawEncrypt(pubParam, m));
+
+        //
+        // decrypted value as large as possible
+        //
+        m = pubParam.getModulus().subtract(BigInteger.ONE);
+
+        checkDataWrong(label + " max data", engine, privParam, rawEncrypt(pubParam, m));
+    }
+
+    private void checkDataWrong(
+        String label,
+        AsymmetricBlockCipher engine,
+        RSAKeyParameters privParam,
+        byte[] ciphertext)
+    {
+        AsymmetricBlockCipher cipher = new OAEPEncoding(engine);
+
+        cipher.init(false, privParam);
+
+        try
+        {
+            cipher.processBlock(ciphertext, 0, ciphertext.length);
+        }
+        catch (InvalidCipherTextException e)
+        {
+            if (!"data wrong".equals(e.getMessage()))
+            {
+                fail(label + " wrong exception message", "data wrong", e.getMessage());
+            }
+
+            return;
+        }
+        catch (RuntimeException e)
+        {
+            fail(label + " unexpected exception: " + e.toString(), e);
+        }
+
+        fail(label + " malformed block accepted");
+    }
+
+    private byte[] rawEncrypt(
+        RSAKeyParameters pubParam,
+        BigInteger m)
+    {
+        return BigIntegers.asUnsignedByteArray(m.modPow(pubParam.getExponent(), pubParam.getModulus()));
+    }
+
+    /*
+     * build a masked OAEP block (SHA-1, MGF1-SHA-1): seed || lHash || 00..00 || separator || msg
+     */
+    private byte[] createEncodedBlock(
+        int blockLength,
+        byte[] lHash,
+        byte separator,
+        byte[] msg)
+    {
+        int hLen = lHash.length;
+        byte[] block = new byte[blockLength];
+
+        for (int i = 0; i != hLen; i++)
+        {
+            block[i] = (byte)(i + 1);
+        }
+
+        System.arraycopy(lHash, 0, block, hLen, hLen);
+
+        block[blockLength - msg.length - 1] = separator;
+
+        System.arraycopy(msg, 0, block, blockLength - msg.length, msg.length);
+
+        byte[] dbMask = mgf1(block, 0, hLen, blockLength - hLen);
+
+        for (int i = hLen; i != blockLength; i++)
+        {
+            block[i] ^= dbMask[i - hLen];
+        }
+
+        byte[] seedMask = mgf1(block, hLen, blockLength - hLen, hLen);
+
+        for (int i = 0; i != hLen; i++)
+        {
+            block[i] ^= seedMask[i];
+        }
+
+        return block;
+    }
+
+    private byte[] mgf1(
+        byte[] z,
+        int zOff,
+        int zLen,
+        int length)
+    {
+        byte[] mgfSeed = new byte[zLen];
+        byte[] mask = new byte[length];
+
+        System.arraycopy(z, zOff, mgfSeed, 0, zLen);
+
+        MGF1BytesGenerator mgf = new MGF1BytesGenerator(new SHA1Digest());
+
+        mgf.init(new MGFParameters(mgfSeed));
+
+        mgf.generateBytes(mask, 0, length);
+
+        return mask;
+    }
+
     public OAEPTest()
     {
     }
@@ -770,6 +961,8 @@ public class OAEPTest
         oaepVecTest(1024, 5, pubParam, privParam, seed_1024_5, input_1024_5, output_1024_5);
         oaepVecTest(1024, 6, pubParam, privParam, seed_1024_6, input_1024_6, output_1024_6);
 
+        decodingErrorTest("1024", pubParam, privParam);
+
         pubParam = new RSAKeyParameters(false, new BigInteger(1, modulus_1027), new BigInteger(1, pubExp_1027));
         privParam = new RSAPrivateCrtKeyParameters(pubParam.getModulus(), pubParam.getExponent(), new BigInteger(1, privExp_1027), new BigInteger(1, prime1_1027), new BigInteger(1, prime2_1027), new BigInteger(1, primeExp1_1027), new BigInteger(1, primeExp2_1027), new BigInteger(1, crtCoef_1027));
 
@@ -779,6 +972,8 @@ public class OAEPTest
         oaepVecTest(1027, 4, pubParam, privParam, seed_1027_4, input_1027_4, output_1027_4);
         oaepVecTest(1027, 5, pubParam, privParam, seed_1027_5, input_1027_5, output_1027_5);
         oaepVecTest(1027, 6, pubParam, privParam, seed_1027_6, input_1027_6, output_1027_6);
+
+        decodingErrorTest("1027", pubParam, privParam);
 
         //
         // OAEP - public encrypt, private decrypt  differring hashes
