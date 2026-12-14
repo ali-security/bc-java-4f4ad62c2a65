@@ -849,6 +849,14 @@ public class BcKeyStoreSpi
             {
                 throw new IOException("Wrong version of key store.");
             }
+            // version 0/1 stores derive a 16-bit HMAC integrity key (the v2 branch below passes
+            // getMacSize() * 8, the legacy branch passes only getMacSize()), which is
+            // brute-forceable offline. The version field is read from the untrusted file, so only
+            // honour a downgraded version when the caller has explicitly opted in to v1 handling.
+            if (!isBksV1Enabled())
+            {
+                throw new IOException("BKS version 1 keystore not supported (set " + BKS_ENABLE_V1 + " to read legacy stores)");
+            }
         }
 
         int saltLength = dIn.readInt();
@@ -1088,6 +1096,23 @@ public class BcKeyStoreSpi
         }
     }
 
+    /**
+     * System property enabling legacy version 0/1 BKS keystore handling (weak HMAC integrity key).
+     */
+    private static final String BKS_ENABLE_V1 = "org.bouncycastle.bks.enable_v1";
+
+    private static boolean isBksV1Enabled()
+    {
+        try
+        {
+            return "true".equalsIgnoreCase(System.getProperty(BKS_ENABLE_V1));
+        }
+        catch (SecurityException e)
+        {
+            return false;
+        }
+    }
+
     public static class Std
        extends BcKeyStoreSpi
     {
@@ -1103,6 +1128,10 @@ public class BcKeyStoreSpi
         public Version1()
         {
             super(1);
+            if (!isBksV1Enabled())
+            {
+                 throw new IllegalStateException("BKS-V1 not enabled");
+            }
         }
     }
 }

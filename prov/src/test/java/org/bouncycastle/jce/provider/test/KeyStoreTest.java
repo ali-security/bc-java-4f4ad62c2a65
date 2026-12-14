@@ -11,6 +11,7 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
+import java.security.Provider;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Security;
@@ -72,6 +73,8 @@ public class KeyStoreTest
           "NeFYBg==");
 
     char[] oldStorePass = "fredfred".toCharArray();
+
+    private static final String BKS_ENABLE_V1 = "org.bouncycastle.bks.enable_v1";
 
     public void ecStoreTest(
         String  storeName)
@@ -322,6 +325,118 @@ public class KeyStoreTest
         cert.verify(pubKey);
     }
 
+    // CVE-2026-59651: the default BKS keystore must refuse to load a legacy version 0/1 store
+    // (which derives a 16-bit, brute-forceable HMAC integrity key) unless the caller has explicitly
+    // opted in via org.bouncycastle.bks.enable_v1. The legacy tests above run with that system
+    // property set, so it is cleared around the load to exercise the default behaviour.
+    private void v1RejectedByDefaultTest()
+        throws Exception
+    {
+        String old = System.getProperty(BKS_ENABLE_V1);
+        System.clearProperty(BKS_ENABLE_V1);
+        try
+        {
+            KeyStore ks = KeyStore.getInstance("BKS", "BC");
+
+            ks.load(new ByteArrayInputStream(v1BKS), oldStorePass);
+
+            fail("default BKS loaded a version 1 store without " + BKS_ENABLE_V1);
+        }
+        catch (IOException e)
+        {
+            if (!e.getMessage().startsWith("BKS version 1 keystore not supported"))
+            {
+                fail("unexpected exception: " + e.getMessage());
+            }
+        }
+        finally
+        {
+            restoreProperty(BKS_ENABLE_V1, old);
+        }
+    }
+
+    // Version 0 stores share the weak legacy HMAC key derivation with version 1 and the version
+    // field is not covered by the MAC, so relabelling a store as version 0 must be refused by
+    // default as well, while the current version 2 format must still load with the opt-in off.
+    private void legacyVersionDowngradeTest()
+        throws Exception
+    {
+        byte[] v0BKS = (byte[])v1BKS.clone();
+        v0BKS[3] = 0;   // big-endian version int at the start of the store
+
+        String old = System.getProperty(BKS_ENABLE_V1);
+        System.clearProperty(BKS_ENABLE_V1);
+        try
+        {
+            try
+            {
+                KeyStore ks = KeyStore.getInstance("BKS", "BC");
+
+                ks.load(new ByteArrayInputStream(v0BKS), oldStorePass);
+
+                fail("default BKS loaded a version 0 store without " + BKS_ENABLE_V1);
+            }
+            catch (IOException e)
+            {
+                if (!e.getMessage().startsWith("BKS version 1 keystore not supported"))
+                {
+                    fail("unexpected exception: " + e.getMessage());
+                }
+            }
+
+            checkStore(KeyStore.getInstance("BKS", "BC"), v2BKS);
+        }
+        finally
+        {
+            restoreProperty(BKS_ENABLE_V1, old);
+        }
+    }
+
+    private static void restoreProperty(String name, String old)
+    {
+        if (old == null)
+        {
+            System.clearProperty(name);
+        }
+        else
+        {
+            System.setProperty(name, old);
+        }
+    }
+
+    /*
+     * BKS-V1 is only registered when org.bouncycastle.bks.enable_v1 is set as the provider is
+     * constructed; if "BC" was installed before this test set it, re-install it in place.
+     */
+    private static void ensureBksV1Registered()
+    {
+        Provider bc = Security.getProvider("BC");
+        if (bc != null && bc.getService("KeyStore", "BKS-V1") != null)
+        {
+            return;
+        }
+
+        int position = 0;
+        Provider[] providers = Security.getProviders();
+        for (int i = 0; i != providers.length; i++)
+        {
+            if ("BC".equals(providers[i].getName()))
+            {
+                position = i + 1;
+            }
+        }
+
+        Security.removeProvider("BC");
+        if (position > 0)
+        {
+            Security.insertProviderAt(new BouncyCastleProvider(), position);
+        }
+        else
+        {
+            Security.addProvider(new BouncyCastleProvider());
+        }
+    }
+
     private void oldStoreTest()
         throws Exception
     {
@@ -407,11 +522,26 @@ public class KeyStoreTest
     public void performTest()
         throws Exception
     {
-        keyStoreTest("BKS");
-        keyStoreTest("UBER");
-        keyStoreTest("BKS-V1");
-        ecStoreTest("BKS");
-        oldStoreTest();
+        // KeyStoreTest also covers the legacy BKS-V1 type, which is only registered (and only
+        // loads version 0/1 stores) when this property is set.
+        String old = System.getProperty(BKS_ENABLE_V1);
+        System.setProperty(BKS_ENABLE_V1, "true");
+        try
+        {
+            ensureBksV1Registered();
+
+            keyStoreTest("BKS");
+            keyStoreTest("UBER");
+            keyStoreTest("BKS-V1");
+            ecStoreTest("BKS");
+            oldStoreTest();
+            v1RejectedByDefaultTest();
+            legacyVersionDowngradeTest();
+        }
+        finally
+        {
+            restoreProperty(BKS_ENABLE_V1, old);
+        }
         checkException();
         checkOversizedEntryRejected();
         checkLargeEntryStreamed();
@@ -531,6 +661,7 @@ public class KeyStoreTest
     public static void main(
         String[]    args)
     {
+        System.setProperty("org.bouncycastle.bks.enable_v1", "true");
         Security.addProvider(new BouncyCastleProvider());
 
         runTest(new KeyStoreTest());
