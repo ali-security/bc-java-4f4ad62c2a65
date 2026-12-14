@@ -26,6 +26,9 @@ import org.bouncycastle.crypto.params.ParametersWithRandom;
  */
 public class DHAgreement
 {
+    private static final BigInteger ONE = BigInteger.valueOf(1);
+    private static final BigInteger TWO = BigInteger.valueOf(2);
+
     private DHPrivateKeyParameters  key;
     private DHParameters            dhParams;
     private BigInteger              privateValue;
@@ -82,6 +85,15 @@ public class DHAgreement
         DHPublicKeyParameters   pub,
         BigInteger              message)
     {
+        if (pub == null)
+        {
+            throw new NullPointerException("'pub' cannot be null");
+        }
+        if (message == null)
+        {
+            throw new NullPointerException("'message' cannot be null");
+        }
+
         if (!pub.getParameters().equals(dhParams))
         {
             throw new IllegalArgumentException("Diffie-Hellman public key has wrong parameters.");
@@ -89,6 +101,43 @@ public class DHAgreement
 
         BigInteger p = dhParams.getP();
 
-        return message.modPow(key.getX(), p).multiply(pub.getY().modPow(privateValue, p)).mod(p);
+        // Both peer-supplied values are raised to our (potentially static) private key, so both must
+        // pass the DH public-value range/subgroup checks; otherwise a peer can submit a small-order
+        // or out-of-range element and, when our private key is reused, recover it via CRT. The
+        // DHPublicKeyParameters constructor does not validate Y here, so validate both values.
+        BigInteger peerMessage = validatePublicValue(message, dhParams);
+        BigInteger peerY = validatePublicValue(pub.getY(), dhParams);
+
+        BigInteger result = peerY.modPow(privateValue, p);
+        if (result.compareTo(ONE) == 0)
+        {
+            throw new IllegalStateException("Shared key can't be 1");
+        }
+
+        return peerMessage.modPow(key.getX(), p).multiply(result).mod(p);
+    }
+
+    private static BigInteger validatePublicValue(BigInteger y, DHParameters dhParams)
+    {
+        if (y == null)
+        {
+            throw new NullPointerException("y value cannot be null");
+        }
+
+        BigInteger p = dhParams.getP();
+
+        // TLS check
+        if (y.compareTo(TWO) < 0 || y.compareTo(p.subtract(TWO)) > 0)
+        {
+            throw new IllegalArgumentException("invalid DH public key");
+        }
+
+        BigInteger q = dhParams.getQ();
+        if (q != null && !ONE.equals(y.modPow(q, p)))
+        {
+            throw new IllegalArgumentException("Y value does not appear to be in correct group");
+        }
+
+        return y;
     }
 }
