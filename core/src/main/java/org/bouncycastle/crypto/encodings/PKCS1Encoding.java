@@ -9,6 +9,7 @@ import org.bouncycastle.crypto.CipherParameters;
 import org.bouncycastle.crypto.InvalidCipherTextException;
 import org.bouncycastle.crypto.params.AsymmetricKeyParameter;
 import org.bouncycastle.crypto.params.ParametersWithRandom;
+import org.bouncycastle.util.Arrays;
 
 /**
  * this does your basic PKCS 1 v1.5 padding - whether or not you should be using this
@@ -36,6 +37,7 @@ public class PKCS1Encoding
     private boolean                 useStrictLength;
     private int                     pLen = -1;
     private byte[]                  fallback = null;
+    private byte[]                  blockBuffer;
 
     /**
      * Basic constructor.
@@ -129,6 +131,7 @@ public class PKCS1Encoding
 
         this.forPrivateKey = kParam.isPrivate();
         this.forEncryption = forEncryption;
+        this.blockBuffer = new byte[engine.getOutputBlockSize()];
     }
 
     public int getInputBlockSize()
@@ -223,50 +226,87 @@ public class PKCS1Encoding
     }
     
     /**
-     * Checks if the argument is a correctly PKCS#1.5 encoded Plaintext
-     * for encryption.
-     * 
-     * @param encoded The Plaintext.
-     * @param pLen Expected length of the plaintext.
-     * @return Either 0, if the encoding is correct, or -1, if it is incorrect.
+     * Check the argument is a valid encoding with type 1. Returns the plaintext length if valid, or -1 if invalid.
      */
-	private static int checkPkcs1Encoding(byte[] encoded, int pLen) {
-		int correct = 0;
-		/*
-		 * Check if the first two bytes are 0 2
-		 */
-		correct |= (encoded[0] ^ 2);
+    private static int checkPkcs1Encoding1(byte[] buf)
+    {
+        int foundZeroMask = 0;
+        int lastPadPos = 0;
 
-		/*
-		 * Now the padding check, check for no 0 byte in the padding
-		 */
-		int plen = encoded.length - (
-				  pLen /* Lenght of the PMS */
-				+  1 /* Final 0-byte before PMS */
-		);
+        // The first byte should be 0x01
+        int badPadSign = -((buf[0] & 0xFF) ^ 0x01);
 
-		for (int i = 1; i < plen; i++) {
-			int tmp = encoded[i];
-			tmp |= tmp >> 1;
-			tmp |= tmp >> 2;
-			tmp |= tmp >> 4;
-			correct |= (tmp & 1) - 1;
-		}
+        // There must be a zero terminator for the padding somewhere
+        for (int i = 1; i < buf.length; ++i)
+        {
+            int padByte = buf[i] & 0xFF;
+            int is0x00Mask = ((padByte ^ 0x00) - 1) >> 31;
+            int is0xFFMask = ((padByte ^ 0xFF) - 1) >> 31;
+            lastPadPos ^= i & ~foundZeroMask & is0x00Mask;
+            foundZeroMask |= is0x00Mask;
+            badPadSign |= ~(foundZeroMask | is0xFFMask);
+        }
 
-		/*
-		 * Make sure the padding ends with a 0 byte.
-		 */
-		correct |= encoded[encoded.length - (pLen +1)];
+        // The header should be at least 10 bytes
+        badPadSign |= lastPadPos - 9;
 
-		/*
-		 * Return 0 or 1, depending on the result.
-		 */
-		correct |= correct >> 1;
-		correct |= correct >> 2;
-		correct |= correct >> 4;
-		return ~((correct & 1) - 1);
-	}
-    
+        int plaintextLength = buf.length - 1 - lastPadPos;
+        return plaintextLength | badPadSign >> 31;
+    }
+
+    /**
+     * Check the argument is a valid encoding with type 2. Returns the plaintext length if valid, or -1 if invalid.
+     */
+    private static int checkPkcs1Encoding2(byte[] buf)
+    {
+        int foundZeroMask = 0;
+        int lastPadPos = 0;
+
+        // The first byte should be 0x02
+        int badPadSign = -((buf[0] & 0xFF) ^ 0x02);
+
+        // There must be a zero terminator for the padding somewhere
+        for (int i = 1; i < buf.length; ++i)
+        {
+            int padByte = buf[i] & 0xFF;
+            int is0x00Mask = ((padByte ^ 0x00) - 1) >> 31;
+            lastPadPos ^= i & ~foundZeroMask & is0x00Mask;
+            foundZeroMask |= is0x00Mask;
+        }
+
+        // The header should be at least 10 bytes
+        badPadSign |= lastPadPos - 9;
+
+        int plaintextLength = buf.length - 1 - lastPadPos;
+        return plaintextLength | badPadSign >> 31;
+    }
+
+    /**
+     * Check the argument is a valid encoding with type 2 of a plaintext with the given length. Returns 0 if
+     * valid, or -1 if invalid.
+     */
+    private static int checkPkcs1Encoding2(byte[] buf, int plaintextLength)
+    {
+        // The first byte should be 0x02
+        int badPadSign = -((buf[0] & 0xFF) ^ 0x02);
+
+        int lastPadPos = buf.length - 1 - plaintextLength;
+
+        // The header should be at least 10 bytes
+        badPadSign |= lastPadPos - 9;
+
+        // All pad bytes before the last one should be non-zero
+        for (int i = 1; i < lastPadPos; ++i)
+        {
+            badPadSign |= (buf[i] & 0xFF) - 1;
+        }
+
+        // Last pad byte should be zero
+        badPadSign |= -(buf[lastPadPos] & 0xFF);
+
+        return badPadSign >> 31;
+    }
+
 
     /**
      * Decode PKCS#1.5 encoding, and return a random value if the padding is not correct.
@@ -287,51 +327,45 @@ public class PKCS1Encoding
             throw new InvalidCipherTextException("sorry, this method is only for decryption, not for signing");
         }
 
-        byte[] block = engine.processBlock(in, inOff, inLen);
-        byte[] random = null;
-        if (this.fallback == null)
+        int plaintextLength = this.pLen;
+
+        byte[] random = fallback;
+        if (fallback == null)
         {
-            random = new byte[this.pLen];
+            random = new byte[plaintextLength];
             this.random.nextBytes(random);
         }
-        else
+
+        int badPadMask = 0;
+        int strictBlockSize = engine.getOutputBlockSize();
+        byte[] block = engine.processBlock(in, inOff, inLen);
+
+        byte[] data = block;
+        if (block.length != strictBlockSize)
         {
-            random = fallback;
+            if (useStrictLength || block.length < strictBlockSize)
+            {
+                data = blockBuffer;
+            }
         }
 
-		/*
-		 * TODO: This is a potential dangerous side channel. However, you can
-		 * fix this by changing the RSA engine in a way, that it will always
-		 * return blocks of the same length and prepend them with 0 bytes if
-		 * needed.
-		 */
-        if (block.length < getOutputBlockSize())
-        {
-            throw new InvalidCipherTextException("block truncated");
-        }
+        badPadMask |= checkPkcs1Encoding2(data, plaintextLength);
 
-		/*
-		 * TODO: Potential side channel. Fix it by making the engine always
-		 * return blocks of the correct length.
-		 */
-        if (useStrictLength && block.length != engine.getOutputBlockSize())
-        {
-            throw new InvalidCipherTextException("block incorrect size");
-        }
-
-		/*
-		 * Check the padding.
-		 */
-        int correct = PKCS1Encoding.checkPkcs1Encoding(block, this.pLen);
-		
 		/*
 		 * Now, to a constant time constant memory copy of the decrypted value
 		 * or the random value, depending on the validity of the padding.
 		 */
-        byte[] result = new byte[this.pLen];
-        for (int i = 0; i < this.pLen; i++)
+        int dataOff = data.length - plaintextLength;
+        byte[] result = new byte[plaintextLength];
+        for (int i = 0; i < plaintextLength; ++i)
         {
-            result[i] = (byte)((block[i + (block.length - pLen)] & (~correct)) | (random[i] & correct));
+            result[i] = (byte)((data[dataOff + i] & ~badPadMask) | (random[i] & badPadMask));
+        }
+
+        Arrays.fill(block, (byte)0);
+        for (int i = 0, limit = Math.max(0, blockBuffer.length - block.length); i < limit; i++)
+        {
+            blockBuffer[i] = 0;
         }
 
         return result;
@@ -350,69 +384,44 @@ public class PKCS1Encoding
          * If the length of the expected plaintext is known, we use a constant-time decryption.
          * If the decryption fails, we return a random value.
          */
-		if (this.pLen != -1) {
-    		return this.decodeBlockOrRandom(in, inOff, inLen);
-    	}
-    	
+        if (forPrivateKey && this.pLen != -1)
+        {
+            return this.decodeBlockOrRandom(in, inOff, inLen);
+        }
+
+        int strictBlockSize = engine.getOutputBlockSize();
         byte[] block = engine.processBlock(in, inOff, inLen);
+        boolean incorrectLength = useStrictLength & (block.length != strictBlockSize);
 
-        if (block.length < getOutputBlockSize())
+        byte[] data = block;
+        if (block.length < strictBlockSize)
         {
-            throw new InvalidCipherTextException("block truncated");
+            data = blockBuffer;
         }
 
-        byte type = block[0];
+        int plaintextLength = forPrivateKey ? checkPkcs1Encoding2(data) : checkPkcs1Encoding1(data);
 
-        if (forPrivateKey)
+        try
         {
-            if (type != 2)
+            if (plaintextLength < 0)
             {
-                throw new InvalidCipherTextException("unknown block type");
+                throw new InvalidCipherTextException("block incorrect");
+            }
+            if (incorrectLength)
+            {
+                throw new InvalidCipherTextException("block incorrect size");
+            }
+            byte[] result = new byte[plaintextLength];
+            System.arraycopy(data, data.length - plaintextLength, result, 0, plaintextLength);
+            return result;
+        }
+        finally
+        {
+            Arrays.fill(block, (byte)0);
+            for (int i = 0, limit = Math.max(0, blockBuffer.length - block.length); i < limit; i++)
+            {
+                blockBuffer[i] = 0;
             }
         }
-        else
-        {
-            if (type != 1)
-            {
-                throw new InvalidCipherTextException("unknown block type");
-            }
-        }
-
-        if (useStrictLength && block.length != engine.getOutputBlockSize())
-        {
-            throw new InvalidCipherTextException("block incorrect size");
-        }
-        
-        //
-        // find and extract the message block.
-        //
-        int start;
-        
-        for (start = 1; start != block.length; start++)
-        {
-            byte pad = block[start];
-            
-            if (pad == 0)
-            {
-                break;
-            }
-            if (type == 1 && pad != (byte)0xff)
-            {
-                throw new InvalidCipherTextException("block padding incorrect");
-            }
-        }
-
-        start++;           // data should start at the next byte
-
-        if (start > block.length || start < HEADER_LENGTH)
-        {
-            throw new InvalidCipherTextException("no data in block");
-        }
-
-        byte[]  result = new byte[block.length - start];
-
-        System.arraycopy(block, start, result, 0, result.length);
-
-        return result;
     }
 }
