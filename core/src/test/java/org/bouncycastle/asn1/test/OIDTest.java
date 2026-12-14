@@ -7,7 +7,9 @@ import java.io.IOException;
 import org.bouncycastle.asn1.ASN1InputStream;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.ASN1OutputStream;
+import org.bouncycastle.asn1.DEROctetString;
 import org.bouncycastle.asn1.DEROutputStream;
+import org.bouncycastle.asn1.DERTaggedObject;
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
 import org.bouncycastle.util.encoders.Hex;
 import org.bouncycastle.util.test.SimpleTest;
@@ -118,9 +120,110 @@ public class OIDTest
         }
     }
 
+    private void isTrue(String message, boolean condition)
+    {
+        if (!condition)
+        {
+            fail(message);
+        }
+    }
+
+    private static byte[] oidEncoding(int contentsLength)
+    {
+        byte[] enc = new byte[4 + contentsLength];
+        enc[0] = 0x06;
+        enc[1] = (byte)0x82;
+        enc[2] = (byte)(contentsLength >> 8);
+        enc[3] = (byte)contentsLength;
+        enc[4] = 0x2a;
+        for (int i = 5; i < enc.length; i++)
+        {
+            enc[i] = 0x01;
+        }
+        return enc;
+    }
+
+    private void contentsLengthLimitCheck()
+        throws IOException
+    {
+        // CVE-2025-8885: OID contents are capped at 4096 octets, and the identifier at 16385 chars.
+        ASN1ObjectIdentifier atLimit = (ASN1ObjectIdentifier)new ASN1InputStream(oidEncoding(4096)).readObject();
+        isTrue("4096-octet OID must parse", atLimit.getId().startsWith("1.2.1.1"));
+
+        try
+        {
+            new ASN1InputStream(oidEncoding(4097)).readObject();
+            fail("4097-octet OID must be rejected");
+        }
+        catch (IOException e)
+        {
+            // expected
+        }
+
+        StringBuffer id = new StringBuffer("1.2");
+        while (id.length() <= 16385)
+        {
+            id.append(".1");
+        }
+        try
+        {
+            new ASN1ObjectIdentifier(id.toString());
+            fail("OID string over 16385 chars must be rejected");
+        }
+        catch (IllegalArgumentException e)
+        {
+            // expected
+        }
+    }
+
+    private void taggedContentsLengthLimitCheck()
+    {
+        // CVE-2025-8885: an implicitly tagged OID must also respect the contents length limit.
+        byte[] contents = new byte[4097];
+        contents[0] = 0x2a;
+        for (int i = 1; i < contents.length; i++)
+        {
+            contents[i] = 0x01;
+        }
+
+        try
+        {
+            ASN1ObjectIdentifier.getInstance(new DERTaggedObject(false, 0, new DEROctetString(contents)), false);
+            fail("implicitly tagged 4097-octet OID must be rejected");
+        }
+        catch (IllegalArgumentException e)
+        {
+            // expected
+        }
+    }
+
+    private void branchLengthLimitCheck()
+    {
+        // CVE-2025-8885: branching must not produce an identifier over 16385 chars.
+        StringBuffer branch = new StringBuffer("1");
+        while (branch.length() <= 16385)
+        {
+            branch.append(".1");
+        }
+
+        try
+        {
+            new ASN1ObjectIdentifier("1.2").branch(branch.toString());
+            fail("OID branch over 16385 chars must be rejected");
+        }
+        catch (IllegalArgumentException e)
+        {
+            // expected
+        }
+    }
+
     public void performTest()
         throws IOException
     {
+        contentsLengthLimitCheck();
+        taggedContentsLengthLimitCheck();
+        branchLengthLimitCheck();
+
         recodeCheck("2.100.3", req1);
         recodeCheck("1.2.54.34359733987.17", req2);
         
