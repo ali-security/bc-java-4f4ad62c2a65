@@ -90,6 +90,7 @@ import org.bouncycastle.jcajce.provider.config.PKCS12StoreParameter;
 import org.bouncycastle.jcajce.provider.symmetric.util.BCPBEKey;
 import org.bouncycastle.jcajce.spec.GOST28147ParameterSpec;
 import org.bouncycastle.jcajce.spec.PBKDF2KeySpec;
+import org.bouncycastle.jce.PKCS12Util;
 import org.bouncycastle.jce.interfaces.BCKeyStore;
 import org.bouncycastle.jce.interfaces.PKCS12BagAttributeCarrier;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
@@ -605,7 +606,7 @@ public class PKCS12KeyStoreSpi
                     algorithm.getId(), bcProvider);
                 PBEParameterSpec defParams = new PBEParameterSpec(
                     pbeParams.getIV(),
-                    pbeParams.getIterations().intValue());
+                    PKCS12Util.validateIterationCount(pbeParams.getIterations()));
 
                 SecretKey k = keyFact.generateSecret(pbeSpec);
 
@@ -651,7 +652,7 @@ public class PKCS12KeyStoreSpi
                 algorithm, bcProvider);
             PBEParameterSpec defParams = new PBEParameterSpec(
                 pbeParams.getIV(),
-                pbeParams.getIterations().intValue());
+                PKCS12Util.validateIterationCount(pbeParams.getIterations()));
 
             Cipher cipher = Cipher.getInstance(algorithm, bcProvider);
 
@@ -688,7 +689,7 @@ public class PKCS12KeyStoreSpi
                 SecretKeyFactory keyFact = SecretKeyFactory.getInstance(algorithm.getId(), bcProvider);
                 PBEParameterSpec defParams = new PBEParameterSpec(
                     pbeParams.getIV(),
-                    pbeParams.getIterations().intValue());
+                    PKCS12Util.validateIterationCount(pbeParams.getIterations()));
                 BCPBEKey key = (BCPBEKey)keyFact.generateSecret(pbeSpec);
 
                 key.setTryWrongPKCS12Zero(wrongPKCS12Zero);
@@ -729,16 +730,18 @@ public class PKCS12KeyStoreSpi
         PBKDF2Params func = PBKDF2Params.getInstance(alg.getKeyDerivationFunc().getParameters());
         AlgorithmIdentifier encScheme = AlgorithmIdentifier.getInstance(alg.getEncryptionScheme());
 
+        int iterationCount = PKCS12Util.validateIterationCount(func.getIterationCount());
+
         SecretKeyFactory keyFact = SecretKeyFactory.getInstance(alg.getKeyDerivationFunc().getAlgorithm().getId(), bcProvider);
         SecretKey key;
 
         if (func.isDefaultPrf())
         {
-            key = keyFact.generateSecret(new PBEKeySpec(password, func.getSalt(), func.getIterationCount().intValue(), keySizeProvider.getKeySize(encScheme)));
+            key = keyFact.generateSecret(new PBEKeySpec(password, func.getSalt(), iterationCount, keySizeProvider.getKeySize(encScheme)));
         }
         else
         {
-            key = keyFact.generateSecret(new PBKDF2KeySpec(password, func.getSalt(), func.getIterationCount().intValue(), keySizeProvider.getKeySize(encScheme), func.getPrf()));
+            key = keyFact.generateSecret(new PBKDF2KeySpec(password, func.getSalt(), iterationCount, keySizeProvider.getKeySize(encScheme), func.getPrf()));
         }
 
         Cipher cipher = Cipher.getInstance(alg.getEncryptionScheme().getAlgorithm().getId());
@@ -798,16 +801,16 @@ public class PKCS12KeyStoreSpi
 
         if (bag.getMacData() != null)           // check the mac code
         {
-            MacData mData = bag.getMacData();
-            DigestInfo dInfo = mData.getMac();
-            AlgorithmIdentifier algId = dInfo.getAlgorithmId();
-            byte[] salt = mData.getSalt();
-            int itCount = mData.getIterationCount().intValue();
-
-            byte[] data = ((ASN1OctetString)info.getContent()).getOctets();
-
             try
             {
+                MacData mData = bag.getMacData();
+                DigestInfo dInfo = mData.getMac();
+                AlgorithmIdentifier algId = dInfo.getAlgorithmId();
+                byte[] salt = mData.getSalt();
+                int itCount = PKCS12Util.validateIterationCount(mData.getIterationCount());
+
+                byte[] data = ((ASN1OctetString)info.getContent()).getOctets();
+
                 byte[] res = calculatePbeMac(algId.getAlgorithm(), salt, itCount, password, false, data);
                 byte[] dig = dInfo.getDigest();
 

@@ -2,6 +2,7 @@ package org.bouncycastle.jce.provider.test;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.math.BigInteger;
 import java.security.Key;
 import java.security.KeyFactory;
@@ -24,17 +25,30 @@ import java.util.Vector;
 
 import org.bouncycastle.asn1.ASN1Encodable;
 import org.bouncycastle.asn1.ASN1InputStream;
+import org.bouncycastle.asn1.ASN1Integer;
 import org.bouncycastle.asn1.ASN1OctetString;
 import org.bouncycastle.asn1.ASN1Sequence;
 import org.bouncycastle.asn1.ASN1StreamParser;
 import org.bouncycastle.asn1.DERBMPString;
+import org.bouncycastle.asn1.DERNull;
+import org.bouncycastle.asn1.DEROctetString;
+import org.bouncycastle.asn1.DERSequence;
 import org.bouncycastle.asn1.DERSequenceParser;
+import org.bouncycastle.asn1.nist.NISTObjectIdentifiers;
+import org.bouncycastle.asn1.oiw.OIWObjectIdentifiers;
+import org.bouncycastle.asn1.pkcs.AuthenticatedSafe;
 import org.bouncycastle.asn1.pkcs.ContentInfo;
 import org.bouncycastle.asn1.pkcs.EncryptedData;
 import org.bouncycastle.asn1.pkcs.EncryptedPrivateKeyInfo;
+import org.bouncycastle.asn1.pkcs.EncryptionScheme;
+import org.bouncycastle.asn1.pkcs.KeyDerivationFunc;
+import org.bouncycastle.asn1.pkcs.MacData;
+import org.bouncycastle.asn1.pkcs.PBES2Parameters;
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
 import org.bouncycastle.asn1.pkcs.Pfx;
 import org.bouncycastle.asn1.pkcs.SafeBag;
+import org.bouncycastle.asn1.x509.AlgorithmIdentifier;
+import org.bouncycastle.asn1.x509.DigestInfo;
 import org.bouncycastle.jcajce.provider.config.PKCS12StoreParameter;
 import org.bouncycastle.jce.PKCS12Util;
 import org.bouncycastle.jce.X509Principal;
@@ -1187,6 +1201,169 @@ public class PKCS12StoreTest
         {
             fail("Failed deep DER conversion test - inner.");
         }
+
+        testIterationCountDefaultLimit();
+        testIterationCountPropertyLimit();
+    }
+
+    /*
+     * With org.bouncycastle.pkcs12.max_it_count unset, every iteration count read from a PKCS#12
+     * file must still be bounded (default 5,000,000) - otherwise a crafted PFX can force up to
+     * 2^31 - 1 rounds of key derivation before any MAC or decryption failure is reported
+     * (CVE-2026-13586).
+     */
+    private void testIterationCountDefaultLimit()
+        throws Exception
+    {
+        System.clearProperty("org.bouncycastle.pkcs12.max_it_count");
+
+        BigInteger[] badCounts = new BigInteger[]{
+            BigInteger.valueOf(-1),
+            BigInteger.ONE.shiftLeft(31),
+            BigInteger.valueOf(5000001),
+            BigInteger.valueOf(Integer.MAX_VALUE)
+        };
+        String[] expectedMessages = new String[]{
+            "negative iteration count found",
+            "iteration counts >= 2^31 are not suppported",
+            "iteration count 5000001 greater than 5000000",
+            "iteration count 2147483647 greater than 5000000"
+        };
+
+        for (int i = 0; i != badCounts.length; i++)
+        {
+            checkAllIterationCountPaths(badCounts[i], expectedMessages[i]);
+        }
+    }
+
+    /*
+     * org.bouncycastle.pkcs12.max_it_count, when set, replaces the default limit.
+     */
+    private void testIterationCountPropertyLimit()
+        throws Exception
+    {
+        System.setProperty("org.bouncycastle.pkcs12.max_it_count", "1000");
+        try
+        {
+            checkAllIterationCountPaths(BigInteger.valueOf(1001), "iteration count 1001 greater than 1000");
+        }
+        finally
+        {
+            System.clearProperty("org.bouncycastle.pkcs12.max_it_count");
+        }
+    }
+
+    private void checkAllIterationCountPaths(BigInteger count, String expected)
+        throws Exception
+    {
+        StringBuffer accepted = new StringBuffer();
+
+        checkIterationCountRejected(accepted, expected, "MacData",
+            createIterationCountPfx(createSHA1MacData(count), null));
+        checkIterationCountRejected(accepted, expected, "PBE shrouded key bag",
+            createIterationCountPfx(null, createShroudedKeyBagContent(createPKCS12PbeAlgId(count))));
+        checkIterationCountRejected(accepted, expected, "PBES2 shrouded key bag",
+            createIterationCountPfx(null, createShroudedKeyBagContent(createPBES2AlgId(count))));
+        checkIterationCountRejected(accepted, expected, "PBE encrypted data",
+            createIterationCountPfx(null, createEncryptedDataContent(createPKCS12PbeAlgId(count))));
+        checkIterationCountRejected(accepted, expected, "PBES2 encrypted data",
+            createIterationCountPfx(null, createEncryptedDataContent(createPBES2AlgId(count))));
+
+        try
+        {
+            PKCS12Util.convertToDefiniteLength(createIterationCountPfx(createSHA1MacData(count), null), passwd, "BC");
+            accepted.append(" [PKCS12Util.convertToDefiniteLength: converted]");
+        }
+        catch (Exception e)
+        {
+            if (e.getMessage() == null || e.getMessage().indexOf(expected) < 0)
+            {
+                accepted.append(" [PKCS12Util.convertToDefiniteLength: " + e + "]");
+            }
+        }
+
+        if (accepted.length() != 0)
+        {
+            fail("iteration count " + count + " not rejected for:" + accepted);
+        }
+    }
+
+    private void checkIterationCountRejected(StringBuffer accepted, String expected, String label, byte[] pfx)
+    {
+        try
+        {
+            KeyStore store = KeyStore.getInstance("PKCS12", "BC");
+
+            store.load(new ByteArrayInputStream(pfx), passwd);
+            accepted.append(" [" + label + ": loaded]");
+        }
+        catch (Exception e)
+        {
+            if (e.getMessage() == null || e.getMessage().indexOf(expected) < 0)
+            {
+                accepted.append(" [" + label + ": " + e + "]");
+            }
+        }
+    }
+
+    private static byte[] createIterationCountPfx(MacData macData, ContentInfo content)
+        throws IOException
+    {
+        ContentInfo[] contents = (content == null) ? new ContentInfo[0] : new ContentInfo[]{content};
+        AuthenticatedSafe authSafe = new AuthenticatedSafe(contents);
+        ContentInfo mainInfo = new ContentInfo(PKCSObjectIdentifiers.data, new DEROctetString(authSafe.getEncoded()));
+
+        return new Pfx(mainInfo, macData).getEncoded();
+    }
+
+    private static MacData createSHA1MacData(BigInteger iterationCount)
+    {
+        return MacData.getInstance(new DERSequence(new ASN1Encodable[]{
+            new DigestInfo(new AlgorithmIdentifier(OIWObjectIdentifiers.idSHA1, DERNull.INSTANCE), new byte[20]),
+            new DEROctetString(new byte[20]),
+            new ASN1Integer(iterationCount)}));
+    }
+
+    private static ASN1Encodable createPBKDF2Params(BigInteger iterationCount)
+    {
+        return new DERSequence(new ASN1Encodable[]{
+            new DEROctetString(new byte[16]),
+            new ASN1Integer(iterationCount),
+            new ASN1Integer(32),
+            new AlgorithmIdentifier(PKCSObjectIdentifiers.id_hmacWithSHA256, DERNull.INSTANCE)});
+    }
+
+    private static AlgorithmIdentifier createPKCS12PbeAlgId(BigInteger iterationCount)
+    {
+        return new AlgorithmIdentifier(PKCSObjectIdentifiers.pbeWithSHAAnd3_KeyTripleDES_CBC,
+            new DERSequence(new ASN1Encodable[]{
+                new DEROctetString(new byte[20]),
+                new ASN1Integer(iterationCount)}));
+    }
+
+    private static AlgorithmIdentifier createPBES2AlgId(BigInteger iterationCount)
+    {
+        return new AlgorithmIdentifier(PKCSObjectIdentifiers.id_PBES2, new PBES2Parameters(
+            new KeyDerivationFunc(PKCSObjectIdentifiers.id_PBKDF2, createPBKDF2Params(iterationCount)),
+            new EncryptionScheme(NISTObjectIdentifiers.id_aes256_CBC, new DEROctetString(new byte[16]))));
+    }
+
+    private static ContentInfo createShroudedKeyBagContent(AlgorithmIdentifier algId)
+        throws IOException
+    {
+        SafeBag bag = new SafeBag(PKCSObjectIdentifiers.pkcs8ShroudedKeyBag,
+            new EncryptedPrivateKeyInfo(algId, new byte[32]).toASN1Primitive());
+
+        return new ContentInfo(PKCSObjectIdentifiers.data,
+            new DEROctetString(new DERSequence(bag).getEncoded()));
+    }
+
+    private static ContentInfo createEncryptedDataContent(AlgorithmIdentifier algId)
+    {
+        EncryptedData encData = new EncryptedData(PKCSObjectIdentifiers.data, algId,
+            new DEROctetString(new byte[32]));
+
+        return new ContentInfo(PKCSObjectIdentifiers.encryptedData, encData.toASN1Primitive());
     }
 
     public static void main(
