@@ -331,6 +331,76 @@ public class RSATest
         }
     }
 
+    private void testKeyParameterValidation()
+    {
+        BigInteger one = BigInteger.valueOf(1);
+
+        // an even public exponent can never be coprime to phi(n)
+        try
+        {
+            new RSAKeyParameters(false, mod, pubExp.add(one));
+            fail("even public exponent not rejected");
+        }
+        catch (IllegalArgumentException e)
+        {
+            isTrue("RSA: wrong exception message " + e.getMessage(), "RSA publicExponent is even".equals(e.getMessage()));
+        }
+
+        // an even modulus is trivially factored, for public and private keys alike
+        BigInteger evenMod = mod.shiftLeft(1);
+        try
+        {
+            new RSAKeyParameters(false, evenMod, pubExp);
+            fail("even public modulus not rejected");
+        }
+        catch (IllegalArgumentException e)
+        {
+            isTrue("RSA: wrong exception message " + e.getMessage(), "RSA modulus is even".equals(e.getMessage()));
+        }
+
+        try
+        {
+            new RSAKeyParameters(true, evenMod, privExp);
+            fail("even private modulus not rejected");
+        }
+        catch (IllegalArgumentException e)
+        {
+            isTrue("RSA: wrong exception message " + e.getMessage(), "RSA modulus is even".equals(e.getMessage()));
+        }
+
+        // an (odd) modulus with a small prime factor is equally weak
+        BigInteger[] smallPrimes = new BigInteger[]{ BigInteger.valueOf(3), BigInteger.valueOf(5), BigInteger.valueOf(743) };
+        for (int i = 0; i != smallPrimes.length; i++)
+        {
+            BigInteger weakMod = mod.multiply(smallPrimes[i]);
+            try
+            {
+                new RSAKeyParameters(false, weakMod, pubExp);
+                fail("public modulus with small factor " + smallPrimes[i] + " not rejected");
+            }
+            catch (IllegalArgumentException e)
+            {
+                isTrue("RSA: wrong exception message " + e.getMessage(), "RSA modulus has a small prime factor".equals(e.getMessage()));
+            }
+
+            try
+            {
+                new RSAPrivateCrtKeyParameters(weakMod, pubExp, privExp, p, q, pExp, qExp, crtCoef);
+                fail("private modulus with small factor " + smallPrimes[i] + " not rejected");
+            }
+            catch (IllegalArgumentException e)
+            {
+                isTrue("RSA: wrong exception message " + e.getMessage(), "RSA modulus has a small prime factor".equals(e.getMessage()));
+            }
+        }
+
+        // well-formed keys are still accepted, and only the public exponent is parity checked
+        new RSAKeyParameters(false, mod, pubExp);
+        new RSAKeyParameters(true, mod, privExp);
+        new RSAKeyParameters(true, mod, privExp.add(one));
+        new RSAPrivateCrtKeyParameters(mod, pubExp, privExp, p, q, pExp, qExp, crtCoef);
+    }
+
     private void testOAEP(RSAKeyParameters pubParameters, RSAKeyParameters privParameters)
     {
         //
@@ -629,7 +699,7 @@ public class RSATest
         }
 
         genParam = new RSAKeyGenerationParameters(
-            BigInteger.valueOf(0x11), new SecureRandom(), 16, 25);
+            BigInteger.valueOf(0x11), new SecureRandom(), 128, 25);
         pGen.init(genParam);
 
         for (int i = 0; i < 100; ++i)
@@ -638,7 +708,7 @@ public class RSATest
             RSAPrivateCrtKeyParameters privKey = (RSAPrivateCrtKeyParameters) pair.getPrivate();
             BigInteger pqDiff = privKey.getP().subtract(privKey.getQ()).abs();
 
-            if (pqDiff.bitLength() < 5)
+            if (pqDiff.bitLength() < 42)
             {
                 fail("P and Q too close in RSA key pair");
             }
@@ -652,6 +722,7 @@ public class RSATest
         testWrongPaddingPKCS1Block(pubParameters, privParameters);
         testFixedLengthPKCS1ShortPadding(pubParameters, privParameters);
         testFixedLengthPKCS1BadEncodings(pubParameters, privParameters);
+        testKeyParameterValidation();
 
         try
         {

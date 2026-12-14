@@ -104,7 +104,7 @@ public class DHAgreement
         // Both peer-supplied values are raised to our (potentially static) private key, so both must
         // pass the DH public-value range/subgroup checks; otherwise a peer can submit a small-order
         // or out-of-range element and, when our private key is reused, recover it via CRT. The
-        // DHPublicKeyParameters constructor does not validate Y here, so validate both values.
+        // message is never checked elsewhere and getY() may be overridden, so validate both values.
         BigInteger peerMessage = validatePublicValue(message, dhParams);
         BigInteger peerY = validatePublicValue(pub.getY(), dhParams);
 

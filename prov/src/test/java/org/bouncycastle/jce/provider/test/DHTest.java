@@ -7,6 +7,7 @@ import java.io.ObjectOutputStream;
 import java.math.BigInteger;
 import java.security.AlgorithmParameterGenerator;
 import java.security.AlgorithmParameters;
+import java.security.InvalidKeyException;
 import java.security.Key;
 import java.security.KeyFactory;
 import java.security.KeyPair;
@@ -32,6 +33,7 @@ import javax.crypto.spec.DHPrivateKeySpec;
 import javax.crypto.spec.DHPublicKeySpec;
 
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
+import org.bouncycastle.crypto.agreement.DHStandardGroups;
 import org.bouncycastle.jcajce.provider.config.ConfigurableProvider;
 import org.bouncycastle.jce.ECNamedCurveTable;
 import org.bouncycastle.jce.ECPointUtil;
@@ -770,6 +772,73 @@ public class DHTest
         }
     }
 
+    private void testInvalidPeerKeys()
+        throws Exception
+    {
+        BigInteger one = BigInteger.valueOf(1);
+
+        KeyPairGenerator keyGen = KeyPairGenerator.getInstance("DH", "BC");
+
+        keyGen.initialize(new DHParameterSpec(p512, g512));
+
+        KeyPair kp = keyGen.generateKeyPair();
+
+        KeyFactory kFact = KeyFactory.getInstance("DH", "BC");
+        KeyAgreement agreement = KeyAgreement.getInstance("DH", "BC");
+
+        // p - 1 has order 2: the agreed value would be 1 or p - 1 depending on the parity of our
+        // private value, so accepting it leaks private key bits. 0, 1 and p are degenerate.
+        BigInteger[] badValues = new BigInteger[]{ BigInteger.valueOf(0), one, p512.subtract(one), p512 };
+        for (int i = 0; i != badValues.length; i++)
+        {
+            Key badKey = kFact.generatePublic(new DHPublicKeySpec(badValues[i], p512, g512));
+
+            for (int phase = 0; phase != 2; phase++)
+            {
+                agreement.init(kp.getPrivate());
+
+                try
+                {
+                    agreement.doPhase(badKey, phase == 0);
+                    fail("DH KeyAgreement accepted invalid public key " + badValues[i]);
+                }
+                catch (InvalidKeyException e)
+                {
+                    if (!"Invalid DH PublicKey".equals(e.getMessage()))
+                    {
+                        fail("wrong message for invalid public key: " + e.getMessage());
+                    }
+                }
+            }
+        }
+
+        // an in-range Y can still give a shared key of 1: for RFC 3526 group 14, g = 2 has order
+        // q = (p - 1) / 2, so a private value of q reduces g^x to 1.
+        BigInteger p = DHStandardGroups.rfc3526_2048.getP();
+        BigInteger g = DHStandardGroups.rfc3526_2048.getG();
+        BigInteger q = p.subtract(one).shiftRight(1);
+
+        agreement.init(kFact.generatePrivate(new DHPrivateKeySpec(q, p, g)));
+
+        try
+        {
+            agreement.doPhase(kFact.generatePublic(new DHPublicKeySpec(g, p, g)), true);
+            fail("DH KeyAgreement accepted a shared key of 1");
+        }
+        catch (InvalidKeyException e)
+        {
+            if (!"Shared key can't be 1".equals(e.getMessage()))
+            {
+                fail("wrong message for shared key of 1: " + e.getMessage());
+            }
+        }
+
+        // a valid peer key is still accepted
+        agreement.init(kp.getPrivate());
+        agreement.doPhase(keyGen.generateKeyPair().getPublic(), true);
+        agreement.generateSecret();
+    }
+
     private void testInitialise()
         throws Exception
     {
@@ -974,6 +1043,7 @@ public class DHTest
         testECDH("ECDHwithSHA1KDF", "DESEDE", 192);
 
         testExceptions();
+        testInvalidPeerKeys();
         testDESAndDESede(g768, p768);
         testInitialise();
         testSmallSecret();
