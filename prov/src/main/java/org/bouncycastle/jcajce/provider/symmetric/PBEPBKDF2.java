@@ -1,6 +1,7 @@
 package org.bouncycastle.jcajce.provider.symmetric;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.security.spec.AlgorithmParameterSpec;
 import java.security.spec.InvalidKeySpecException;
 import java.security.spec.InvalidParameterSpecException;
@@ -27,9 +28,41 @@ import org.bouncycastle.jcajce.spec.PBKDF2KeySpec;
 
 public class PBEPBKDF2
 {
+    /**
+     * Upper bound on the PBKDF2 iteration count honoured by this provider (both the
+     * SecretKeyFactory derivation and the AlgorithmParameters parse a Cipher performs for PBES2).
+     * The count can travel inside an unauthenticated container, so an unbounded count is a
+     * CPU-exhaustion vector. Default 10,000,000.
+     */
+    private static final String PBE_MAX_ITERATION_COUNT = "org.bouncycastle.pbe.max_iteration_count";
+
+    private static final int DEFAULT_MAX_ITERATION_COUNT = 10000000;
+
     private PBEPBKDF2()
     {
 
+    }
+
+    private static int getMaxIterationCount()
+    {
+        try
+        {
+            String value = System.getProperty(PBE_MAX_ITERATION_COUNT);
+            if (value != null)
+            {
+                return Integer.parseInt(value.trim());
+            }
+        }
+        catch (SecurityException e)
+        {
+            // fall through to the default
+        }
+        catch (NumberFormatException e)
+        {
+            // fall through to the default
+        }
+
+        return DEFAULT_MAX_ITERATION_COUNT;
     }
 
     public static class AlgParams
@@ -93,6 +126,18 @@ public class PBEPBKDF2
             throws IOException
         {
             this.params = PBKDF2Params.getInstance(ASN1Primitive.fromByteArray(params));
+
+            // The iteration count here comes from an untrusted encoding (e.g. a PBES2 keyDerivationFunc
+            // parsed straight from a wire structure) and drives a PBKDF2 derivation, so an over-sized
+            // count is a pre-auth CPU DoS. Reject a count above PBE_MAX_ITERATION_COUNT (default
+            // 10,000,000). Compared as a BigInteger so a value beyond the int range cannot wrap past
+            // the check.
+            BigInteger iterationCount = this.params.getIterationCount();
+            int maxIT = getMaxIterationCount();
+            if (iterationCount.compareTo(BigInteger.valueOf(maxIT)) > 0)
+            {
+                throw new IOException("iteration count (" + iterationCount + ") greater than " + maxIT);
+            }
         }
 
         protected void engineInit(
@@ -144,6 +189,15 @@ public class PBEPBKDF2
                 {
                     throw new InvalidKeySpecException("positive iteration count required: "
                         + pbeSpec.getIterationCount());
+                }
+
+                // Defence in depth: bound the iteration count driving PBKDF2 so an over-sized value
+                // reaching the derivation - e.g. via an untrusted PBES2 structure - is rejected.
+                int maxIT = getMaxIterationCount();
+                if (pbeSpec.getIterationCount() > maxIT)
+                {
+                    throw new InvalidKeySpecException("iteration count (" + pbeSpec.getIterationCount()
+                        + ") greater than " + maxIT);
                 }
 
                 if (pbeSpec.getKeyLength() <= 0)
