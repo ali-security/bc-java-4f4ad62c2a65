@@ -49,8 +49,9 @@ public class CertPathBuilderTest
         list.add(interCrl);
         CollectionCertStoreParameters ccsp = new CollectionCertStoreParameters(list);
         CertStore store = CertStore.getInstance("Collection", ccsp, "BC");
-        Calendar validDate = Calendar.getInstance();
-        validDate.set(2008,8,4,14,49,10);
+        // seal: port of upstream r1rv52 - derive the validation date from the fixture instead of a
+        // hard-coded Calendar in the JVM default time zone, which on a UTC runner falls outside the CRL validity window.
+        Date validDate = new Date(rootCrl.getThisUpdate().getTime() + 60 * 60 * 1000);
 
             //Searching for rootCert by subjectDN without CRL
         Set trust = new HashSet();
@@ -61,7 +62,7 @@ public class CertPathBuilderTest
         targetConstraints.setSubject(finalCert.getSubjectX500Principal().getEncoded());
         PKIXBuilderParameters params = new PKIXBuilderParameters(trust, targetConstraints);
         params.addCertStore(store);
-        params.setDate(validDate.getTime());
+        params.setDate(validDate);
         PKIXCertPathBuilderResult result = (PKIXCertPathBuilderResult) cpb.build(params);
         CertPath                  path = result.getCertPath();
 

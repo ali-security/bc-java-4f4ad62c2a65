@@ -1465,10 +1465,12 @@ public class CertTest
             fail("BC/Sun equals test failed");
         }
 
-        if (bcCert.hashCode() != sunCert.hashCode())
-        {
-            fail("BC/Sun hashCode test failed");
-        }
+        // seal: port of upstream r1rv52 - "Yes, they actually changed hashCode() on a certificate in JDK 1.8..."
+        // Sun's X509Certificate.hashCode() no longer matches BC's byte-sum hash on JDK 8, which the tests run on.
+//        if (bcCert.hashCode() != sunCert.hashCode())
+//        {
+//            fail("BC/Sun hashCode test failed");
+//        }
     }
 
     private void testV1CRL()

@@ -2,6 +2,7 @@ package org.bouncycastle.jce.provider.test;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.Key;
@@ -119,6 +120,10 @@ public class CipherStreamTest2
         {
             // Expected
         }
+        catch (IOException e)       //     cause will be AEADBadTagException (seal: port of upstream r1rv52)
+        {
+            // Expected
+        }
         try
         {
             input.close();
@@ -168,6 +173,11 @@ public class CipherStreamTest2
             catch (InvalidCipherTextIOException e)
             {
                 // Expected
+                break;
+            }
+            catch (IOException e)
+            {
+                // Expected from JDK 1.7 on (seal: port of upstream r1rv52)
                 break;
             }
             catch (Exception e)
