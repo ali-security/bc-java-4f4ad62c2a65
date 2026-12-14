@@ -154,6 +154,8 @@
                 <exclude name="**/KDFDoublePipelineIteratorGeneratorTest.java" />
                 <exclude name="**/KDFCounterGeneratorTest.java" />
                 <exclude name="**/jce/provider/test/AEADTest.java" />
+                <!-- uses EncryptedPrivateKeyInfo.getKeySpec(Key, String), which 1.3 does not have -->
+                <exclude name="**/jce/provider/test/PBEIterationCountTest.java" />
             </fileset>
             <fileset dir="pkix/src/test/java">
                 <exclude name="**/SunProviderTest.java" />

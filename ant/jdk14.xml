@@ -80,6 +80,8 @@
                 <exclude name="**/pqc/**/BitStringTest.java" />
 		<exclude name="**/jcajce/provider/test/*.java" />
 		<exclude name="**/jce/provider/test/JceTestUtil.java" />
+                <!-- uses EncryptedPrivateKeyInfo.getKeySpec(Key, String), which 1.4 does not have -->
+                <exclude name="**/jce/provider/test/PBEIterationCountTest.java"/>
             </fileset>
             <fileset dir="core/src/test/" includes="**/*.properties" />
             <fileset dir="prov/src/main/" includes="**/*.properties" />

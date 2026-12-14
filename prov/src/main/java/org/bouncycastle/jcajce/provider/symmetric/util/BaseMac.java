@@ -68,6 +68,7 @@ public class BaseMac
             }
             else if (params instanceof PBEParameterSpec)
             {
+                PBE.Util.checkIterationCount(params);
                 param = PBE.Util.makePBEMacParameters(k, params);
             }
             else
